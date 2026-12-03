@@ -70,7 +70,7 @@ impl Codex {
         Ok(codex)
     }
 
-    fn isolated_version(
+    pub(super) fn isolated_version(
         &self,
         fixture: &Fixture,
         environment: &BTreeMap<String, String>,

@@ -88,23 +88,26 @@ pub fn run(options: &Options) -> Result<Status, String> {
             .clone()
             .unwrap_or_else(|| "unix:///dev/null".into()),
     );
-    let oracle_root = fixture.root.join("oracle");
-    install(&oracle_root, &case.oracle)?;
     let setup_path = fixture.root.join("setup.sh");
     fs::write(&setup_path, &case.setup).map_err(|e| e.to_string())?;
     let setup = script(&setup_path, &fixture, options.timeout_seconds);
     fs::write(options.report.join("setup.log"), &setup.output).map_err(|e| e.to_string())?;
     let mut error = setup.failure_detail.map(|e| format!("Setup: {e}"));
     let mut status = Status::Invalid;
+    let mut agent_version = codex.version.clone();
     let writable_git_metadata = fixture.workspace.join(".git").is_dir();
+    if error.is_none() && !instruction_matches(&fixture.workspace, &instructions) {
+        error = Some("Setup changed the trial instruction".into());
+    }
     if error.is_none() {
-        let execution = execute_agent(
+        let (version, execution) = execute_agent(
             options,
             &codex,
             &fixture,
             writable_git_metadata,
             &case.prompt,
         )?;
+        agent_version = version;
         fs::write(options.report.join("agent.jsonl"), &execution.output)
             .map_err(|e| e.to_string())?;
         error = execution.failure_detail;
@@ -113,6 +116,9 @@ pub fn run(options: &Options) -> Result<Status, String> {
         }
         retain_workspace(&options.report, "result", &fixture.workspace)?;
         if error.is_none() {
+            let oracle_directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let oracle_root = oracle_directory.path();
+            install(oracle_root, &case.oracle)?;
             let oracle = script(
                 &oracle_root.join("run.sh"),
                 &fixture,
@@ -130,11 +136,10 @@ pub fn run(options: &Options) -> Result<Status, String> {
                     .failure_detail
                     .or_else(|| Some("Invalid oracle exit".into()));
             }
+            if snapshot(oracle_root)? != case.oracle {
+                return Err("Oracle changed during trial".into());
+            }
         }
-    }
-    let actual_oracle = snapshot(&oracle_root)?;
-    if actual_oracle != case.oracle {
-        return Err("Oracle changed during trial".into());
     }
     retain_workspace(&options.report, "verified", &fixture.workspace)?;
     fs::write(options.report.join("case.json"), case_bytes).map_err(|e| e.to_string())?;
@@ -143,7 +148,7 @@ pub fn run(options: &Options) -> Result<Status, String> {
         schema: "repository-trial-v1".into(), date: date()?, case: case.id,
         case_hash: fingerprint(fs::read(options.report.join("case.json")).map_err(|e| e.to_string())?),
         instruction_hash: fingerprint(instructions), runner_hash: revision.clone(),
-        agent_version: codex.version, model: options.model.clone(), effort: options.effort.clone(),
+        agent_version, model: options.model.clone(), effort: options.effort.clone(),
         timeout_seconds: options.timeout_seconds, tool_path: options.tool_path.clone(), network: options.network, docker_host: options.docker_host.clone(), writable_git_metadata,
         environment: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH), status, error,
         artifacts: artifact_hashes(&options.report)?,
@@ -160,8 +165,17 @@ pub fn run(options: &Options) -> Result<Status, String> {
     if runner_revision(&executable)? != revision {
         return Err("Runner executable changed during trial".into());
     }
-    write_json(&options.report.join("report.json"), &report)?;
+    let manifest = json_text(&report)?;
+    fs::write(options.report.join("report.sha256"), fingerprint(&manifest))
+        .map_err(|error| error.to_string())?;
+    fs::write(options.report.join("report.json"), manifest).map_err(|error| error.to_string())?;
     Ok(status)
+}
+
+fn instruction_matches(workspace: &Path, instructions: &str) -> bool {
+    let path = workspace.join("AGENTS.md");
+    fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
+        && fs::read_to_string(path).is_ok_and(|installed| installed == instructions)
 }
 
 fn execute_agent(
@@ -170,7 +184,7 @@ fn execute_agent(
     fixture: &Fixture,
     writable_git_metadata: bool,
     prompt: &str,
-) -> Result<CaptureResult, String> {
+) -> Result<(String, CaptureResult), String> {
     let mut args = codex_arguments(&options.model, &options.effort);
     if options.network {
         for argument in &mut args {
@@ -191,17 +205,19 @@ fn execute_agent(
             "-".into(),
         ]);
     }
+    let environment = codex.environment(fixture)?;
+    let version = codex.isolated_version(fixture, &environment)?;
     let execution = capture(
         &codex.command,
         &args,
         CaptureOptions {
             cwd: &fixture.workspace,
-            env: &codex.environment(fixture)?,
+            env: &environment,
             stdin: prompt,
             timeout: Duration::from_secs(options.timeout_seconds),
         },
     );
-    Ok(execution)
+    Ok((version, execution))
 }
 
 /// # Errors
@@ -260,9 +276,13 @@ fn retain_workspace(report: &Path, name: &str, root: &Path) -> Result<(), String
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    fs::write(path, json_text(value)?).map_err(|error| error.to_string())
+}
+
+fn json_text(value: &impl Serialize) -> Result<String, String> {
     let mut text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     text.push('\n');
-    fs::write(path, text).map_err(|e| e.to_string())
+    Ok(text)
 }
 
 fn script(path: &Path, fixture: &Fixture, timeout: u64) -> CaptureResult {
@@ -350,7 +370,7 @@ fn artifact_hashes(root: &Path) -> Result<BTreeMap<String, String>, String> {
         {
             return Err(format!("Non-regular report file: {name}"));
         }
-        if name != "report.json" {
+        if !matches!(name.as_str(), "report.json" | "report.sha256") {
             let hash = hash_artifact(&entry.path()).map_err(|error| format!("{name}: {error}"))?;
             hashes.insert(name, hash);
         }
@@ -373,10 +393,15 @@ fn hash_artifact(path: &Path) -> std::io::Result<String> {
 }
 
 fn read_report(root: &Path) -> Result<Report, String> {
-    let report: Report =
-        serde_json::from_slice(&fs::read(root.join("report.json")).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    if report.schema != "repository-trial-v1" || artifact_hashes(root)? != report.artifacts {
+    let artifacts = artifact_hashes(root)?;
+    let manifest = fs::read(root.join("report.json")).map_err(|error| error.to_string())?;
+    let expected_hash = fs::read_to_string(root.join("report.sha256"))
+        .map_err(|error| format!("Missing or unreadable report fingerprint: {error}"))?;
+    if fingerprint(&manifest) != expected_hash {
+        return Err("Report integrity mismatch".into());
+    }
+    let report: Report = serde_json::from_slice(&manifest).map_err(|error| error.to_string())?;
+    if report.schema != "repository-trial-v1" || artifacts != report.artifacts {
         return Err("Evidence integrity mismatch".into());
     }
     for (path, hash) in [

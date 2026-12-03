@@ -4,14 +4,23 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn trial(root: &Path, oracle: &str, provider: &str, name: &str) -> Result<Value> {
+    trial_with_controls(root, "true\n", oracle, provider, "echo fixture-codex", name)
+}
+
+fn trial_with_controls(
+    root: &Path,
+    setup: &str,
+    oracle: &str,
+    provider: &str,
+    version: &str,
+    name: &str,
+) -> Result<Value> {
     let bin = root.join("bin");
     fs::create_dir_all(&bin)?;
     let codex = bin.join("codex");
     fs::write(
         &codex,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture-codex; exit; fi\n{provider}\n"
-        ),
+        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then {version}; exit; fi\n{provider}\n"),
     )?;
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o755))?;
     fs::write(root.join("instructions.md"), "Synthetic instruction.\n")?;
@@ -19,7 +28,7 @@ fn trial(root: &Path, oracle: &str, provider: &str, name: &str) -> Result<Value>
         root.join("case.json"),
         serde_json::to_vec(&json!({
             "id": "example", "prompt": "Implement the answer.",
-            "files": {"input.txt": "fixture"}, "setup": "true\n",
+            "files": {"input.txt": "fixture"}, "setup": setup,
             "oracle": {"run.sh": oracle}
         }))?,
     )?;
@@ -49,6 +58,88 @@ fn trial(root: &Path, oracle: &str, provider: &str, name: &str) -> Result<Value>
 }
 
 const PROVIDER: &str = "cat >/dev/null\nprintf '42' > answer.txt\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"cached_input_tokens\":0,\"output_tokens\":1}}'";
+
+#[test]
+fn setup_cannot_change_the_instruction_under_test() -> Result {
+    let root = tempfile::tempdir()?;
+    let report = trial_with_controls(
+        root.path(),
+        "printf 'different instructions' > AGENTS.md\n",
+        "true\n",
+        PROVIDER,
+        "echo fixture-codex",
+        "changed",
+    )?;
+    assert_eq!(report.get("status"), Some(&json!("INVALID")));
+    assert_eq!(
+        report.get("error"),
+        Some(&json!("Setup changed the trial instruction"))
+    );
+    assert!(!root.path().join("changed/agent.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn records_provider_version_from_the_execution_environment() -> Result {
+    let root = tempfile::tempdir()?;
+    let report = trial_with_controls(
+        root.path(),
+        "true\n",
+        "true\n",
+        PROVIDER,
+        "case \"$PATH\" in /usr/bin:/bin:*) echo trial-codex;; *) echo bootstrap-codex;; esac",
+        "version",
+    )?;
+    assert_eq!(report.get("status"), Some(&json!("PASS")));
+    assert_eq!(report.get("agent_version"), Some(&json!("trial-codex")));
+    Ok(())
+}
+
+#[test]
+fn oracle_files_are_unavailable_during_the_agent_phase() -> Result {
+    let root = tempfile::tempdir()?;
+    let provider = format!("test ! -e ../oracle/run.sh || exit 3\n{PROVIDER}");
+    let report = trial(
+        root.path(),
+        "test \"$(cat answer.txt)\" = 42 || exit 10\n",
+        &provider,
+        "independent",
+    )?;
+    assert_eq!(report.get("status"), Some(&json!("PASS")));
+    Ok(())
+}
+
+#[test]
+fn comparison_refuses_a_status_only_edit() -> Result {
+    let root = tempfile::tempdir()?;
+    trial(root.path(), "true\n", PROVIDER, "run")?;
+    let directory = root.path().join("run");
+    let manifest = directory.join("report.json");
+    let original = fs::read(&manifest)?;
+    let mut changed: Value = serde_json::from_slice(&original)?;
+    *changed.get_mut("status").ok_or("Missing report status")? = json!("FAIL");
+    fs::write(&manifest, serde_json::to_vec_pretty(&changed)?)?;
+    let compare = || {
+        Command::new(env!("CARGO_BIN_EXE_agent-experiments"))
+            .arg("repository-compare")
+            .arg(&directory)
+            .arg(&directory)
+            .output()
+    };
+    let comparison = compare()?;
+    assert!(!comparison.status.success());
+    assert!(String::from_utf8_lossy(&comparison.stderr).contains("Report integrity mismatch"));
+    fs::write(manifest, original)?;
+    assert!(compare()?.status.success());
+    fs::remove_file(directory.join("report.sha256"))?;
+    let comparison = compare()?;
+    assert!(!comparison.status.success());
+    assert!(
+        String::from_utf8_lossy(&comparison.stderr)
+            .contains("Missing or unreadable report fingerprint")
+    );
+    Ok(())
+}
 
 #[test]
 fn retains_edits_and_scores_a_real_oracle_without_exposing_credentials() -> Result {

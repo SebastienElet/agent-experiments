@@ -45,9 +45,12 @@ completion. These are trusted-code experiments, not an adversarial sandbox.
 Never use private data or credentials in fixtures or retained stdout.
 
 The case JSON has `id`, `prompt`, a nonempty `files` map (relative paths to UTF-8 contents),
-`setup` (Bash), and an `oracle` map containing `run.sh`. Setup runs before the agent;
-`run.sh` runs outside the agent's writable workspace, with the workspace as its working
-directory and first argument. Oracle exit 0 means PASS, 10 means an observed assertion
+`setup` (Bash), and an `oracle` map containing `run.sh`. Setup runs before the agent.
+The runner checks that the installed instruction still matches the input and measures
+the provider version in the trial environment before starting the agent. The runner
+installs the oracle in a separate temporary directory after the agent exits. `run.sh`
+uses the workspace as its working directory and first argument. Oracle exit 0 means
+PASS, 10 means an observed assertion
 failure (FAIL); any other exit, setup/provider failure, invalid protocol, timeout or output
 limit is INVALID. Missing tools and syntax errors must not be relabeled exit 10.
 
@@ -61,7 +64,9 @@ Reinstall dependencies and restore recorded modes when reconstructing a snapshot
 Reports are written only in a new directory; an interrupted directory is incomplete and
 must be preserved separately, never overwritten as a successful run.
 
-`repository-compare <baseline-directory> <candidate-directory>` verifies retained hashes
+`repository-compare <baseline-directory> <candidate-directory>` verifies retained hashes,
+including the manifest fingerprint in `report.sha256`. Reports without that fingerprint
+need a new run to establish a comparison. The command
 and rejects INVALID or incompatible cases, runner binaries, hosts, tools paths, model controls
 and provider versions. It reports observed FAIL-to-PASS change only when instructions differ.
 Fingerprints detect accidental changes, not hostile rewriting. The caller must record actual

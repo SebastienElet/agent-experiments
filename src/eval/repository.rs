@@ -99,14 +99,25 @@ pub fn run(options: &Options) -> Result<Status, String> {
     if error.is_none() && !instruction_matches(&fixture.workspace, &instructions) {
         error = Some("Setup changed the trial instruction".into());
     }
-    if error.is_none() {
-        let (version, execution) = execute_agent(
+    let execution = if error.is_none() {
+        match execute_agent(
             options,
             &codex,
             &fixture,
             writable_git_metadata,
             &case.prompt,
-        )?;
+            &instructions,
+        ) {
+            Ok(execution) => Some(execution),
+            Err(detail) => {
+                error = Some(detail);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some((version, execution)) = execution {
         agent_version = version;
         fs::write(options.report.join("agent.jsonl"), &execution.output)
             .map_err(|e| e.to_string())?;
@@ -116,29 +127,7 @@ pub fn run(options: &Options) -> Result<Status, String> {
         }
         retain_workspace(&options.report, "result", &fixture.workspace)?;
         if error.is_none() {
-            let oracle_directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-            let oracle_root = oracle_directory.path();
-            install(oracle_root, &case.oracle)?;
-            let oracle = script(
-                &oracle_root.join("run.sh"),
-                &fixture,
-                options.timeout_seconds,
-            );
-            fs::write(options.report.join("oracle.log"), &oracle.output)
-                .map_err(|e| e.to_string())?;
-            status = match (oracle.exit_code, oracle.error) {
-                (Some(0), None) => Status::Pass,
-                (Some(10), Some(ExecutionError::AgentFailed)) => Status::Fail,
-                _ => Status::Invalid,
-            };
-            if status == Status::Invalid {
-                error = oracle
-                    .failure_detail
-                    .or_else(|| Some("Invalid oracle exit".into()));
-            }
-            if snapshot(oracle_root)? != case.oracle {
-                return Err("Oracle changed during trial".into());
-            }
+            (status, error) = run_oracle(options, &fixture, &case.oracle)?;
         }
     }
     retain_workspace(&options.report, "verified", &fixture.workspace)?;
@@ -172,6 +161,34 @@ pub fn run(options: &Options) -> Result<Status, String> {
     Ok(status)
 }
 
+fn run_oracle(
+    options: &Options,
+    fixture: &Fixture,
+    files: &BTreeMap<String, String>,
+) -> Result<(Status, Option<String>), String> {
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let root = directory.path();
+    install(root, files)?;
+    let oracle = script(&root.join("run.sh"), fixture, options.timeout_seconds);
+    fs::write(options.report.join("oracle.log"), &oracle.output)
+        .map_err(|error| error.to_string())?;
+    if snapshot(root)? != *files {
+        return Err("Oracle changed during trial".into());
+    }
+    Ok(match (oracle.exit_code, oracle.error) {
+        (Some(0), None) => (Status::Pass, None),
+        (Some(10), Some(ExecutionError::AgentFailed)) => (Status::Fail, None),
+        _ => (
+            Status::Invalid,
+            Some(
+                oracle
+                    .failure_detail
+                    .unwrap_or_else(|| "Invalid oracle exit".into()),
+            ),
+        ),
+    })
+}
+
 fn instruction_matches(workspace: &Path, instructions: &str) -> bool {
     let path = workspace.join("AGENTS.md");
     fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
@@ -184,6 +201,7 @@ fn execute_agent(
     fixture: &Fixture,
     writable_git_metadata: bool,
     prompt: &str,
+    instructions: &str,
 ) -> Result<(String, CaptureResult), String> {
     let mut args = codex_arguments(&options.model, &options.effort);
     if options.network {
@@ -207,6 +225,9 @@ fn execute_agent(
     }
     let environment = codex.environment(fixture)?;
     let version = codex.isolated_version(fixture, &environment)?;
+    if !instruction_matches(&fixture.workspace, instructions) {
+        return Err("Provider preflight changed the trial instruction".into());
+    }
     let execution = capture(
         &codex.command,
         &args,

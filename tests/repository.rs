@@ -96,6 +96,67 @@ fn records_provider_version_from_the_execution_environment() -> Result {
 }
 
 #[test]
+fn provider_preflight_cannot_change_the_instruction_under_test() -> Result {
+    let root = tempfile::tempdir()?;
+    let report = trial_with_controls(
+        root.path(),
+        "true\n",
+        "true\n",
+        PROVIDER,
+        "case \"$PATH\" in /usr/bin:/bin:*) printf 'changed' > AGENTS.md;; esac; echo fixture-codex",
+        "changed",
+    )?;
+    assert_eq!(report.get("status"), Some(&json!("INVALID")));
+    assert_eq!(
+        report.get("error"),
+        Some(&json!("Provider preflight changed the trial instruction"))
+    );
+    assert!(!root.path().join("changed/agent.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn retains_an_invalid_trial_when_the_effective_provider_preflight_fails() -> Result {
+    let root = tempfile::tempdir()?;
+    let report = trial_with_controls(
+        root.path(),
+        "true\n",
+        "true\n",
+        PROVIDER,
+        "case \"$PATH\" in /usr/bin:/bin:*) exit 7;; esac; echo fixture-codex",
+        "unavailable",
+    )?;
+    assert_eq!(report.get("status"), Some(&json!("INVALID")));
+    assert_eq!(
+        report.get("error"),
+        Some(&json!(
+            "Codex isolated preflight failed: process exited with code 7"
+        ))
+    );
+    let directory = root.path().join("unavailable");
+    assert!(!directory.join("agent.jsonl").exists());
+    for artifact in [
+        "case.json",
+        "instructions.txt",
+        "setup.log",
+        "report.sha256",
+    ] {
+        assert!(directory.join(artifact).is_file());
+    }
+    let comparison = Command::new(env!("CARGO_BIN_EXE_agent-experiments"))
+        .arg("repository-compare")
+        .arg(&directory)
+        .arg(&directory)
+        .output()?;
+    assert!(!comparison.status.success());
+    assert!(
+        String::from_utf8_lossy(&comparison.stderr)
+            .contains("INVALID runs cannot establish a comparison")
+    );
+    Ok(())
+}
+
+#[test]
 fn oracle_files_are_unavailable_during_the_agent_phase() -> Result {
     let root = tempfile::tempdir()?;
     let provider = format!("test ! -e ../oracle/run.sh || exit 3\n{PROVIDER}");

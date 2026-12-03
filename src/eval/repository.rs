@@ -9,9 +9,11 @@ use super::{
     sources::fingerprint,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
+    io::{BufRead, BufReader},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -334,11 +336,40 @@ fn collect(root: &Path, path: &Path, files: &mut BTreeMap<String, String>) -> Re
 }
 
 fn artifact_hashes(root: &Path) -> Result<BTreeMap<String, String>, String> {
-    Ok(snapshot(root)?
-        .into_iter()
-        .filter(|(path, _)| path != "report.json")
-        .map(|(path, text)| (path, fingerprint(text)))
-        .collect())
+    let mut hashes = BTreeMap::new();
+    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "Non-UTF-8 report filename")?;
+        if !entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_file()
+        {
+            return Err(format!("Non-regular report file: {name}"));
+        }
+        if name != "report.json" {
+            let hash = hash_artifact(&entry.path()).map_err(|error| format!("{name}: {error}"))?;
+            hashes.insert(name, hash);
+        }
+    }
+    Ok(hashes)
+}
+
+fn hash_artifact(path: &Path) -> std::io::Result<String> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut digest = Sha256::new();
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(hex::encode(digest.finalize()));
+        }
+        digest.update(bytes);
+        let count = bytes.len();
+        reader.consume(count);
+    }
 }
 
 fn read_report(root: &Path) -> Result<Report, String> {

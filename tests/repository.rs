@@ -94,6 +94,48 @@ fn distinguishes_assertion_failure_from_broken_oracle_and_broken_agent() -> Resu
 }
 
 #[test]
+fn retains_and_compares_aggregate_artifacts_larger_than_one_source_file() -> Result {
+    let root = tempfile::tempdir()?;
+    let provider = format!(
+        "{PROVIDER}\nhead -c 3145728 /dev/zero | tr '\\000' x > first.txt\ncp first.txt second.txt"
+    );
+    let report = trial(
+        root.path(),
+        "test -s first.txt && test -s second.txt\n",
+        &provider,
+        "large",
+    )?;
+    assert_eq!(report.get("status"), Some(&json!("PASS")));
+    let directory = root.path().join("large");
+    for artifact in ["result.json", "verified.json"] {
+        assert!(fs::metadata(directory.join(artifact))?.len() > 4 * 1024 * 1024);
+    }
+
+    let compare = || {
+        Command::new(env!("CARGO_BIN_EXE_agent-experiments"))
+            .arg("repository-compare")
+            .arg(&directory)
+            .arg(&directory)
+            .output()
+    };
+    let comparison = compare()?;
+    assert!(
+        comparison.status.success(),
+        "{}",
+        String::from_utf8_lossy(&comparison.stderr)
+    );
+
+    let result_path = directory.join("result.json");
+    let mut result = fs::read(&result_path)?;
+    result.push(b' ');
+    fs::write(result_path, result)?;
+    let comparison = compare()?;
+    assert!(!comparison.status.success());
+    assert!(String::from_utf8_lossy(&comparison.stderr).contains("Evidence integrity mismatch"));
+    Ok(())
+}
+
+#[test]
 fn comparison_rejects_changed_inputs_and_tampered_evidence() -> Result {
     let root = tempfile::tempdir()?;
     trial(root.path(), "exit 10\n", PROVIDER, "one")?;

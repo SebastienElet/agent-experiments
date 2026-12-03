@@ -53,9 +53,10 @@ limit is INVALID. Missing tools and syntax errors must not be relabeled exit 10.
 
 Reports retain the frozen case, installed instruction, Codex JSONL stdout, oracle output,
 pre-oracle source (`result.json`) and post-oracle source (`verified.json`), Unix modes and
-SHA-256 fingerprints. Git metadata and `node_modules` are excluded; non-UTF-8 files,
-symlinks, files over 4 MiB and snapshots over 512 files refuse retention. Stdout is capped
-at 4 MiB per process; stderr is not retained unless a trusted script redirects it.
+SHA-256 fingerprints. Source snapshots exclude Git metadata and `node_modules` and
+reject non-UTF-8 files, symlinks, files over 4 MiB and snapshots over 512 files. The
+serialized snapshots can exceed the per-source-file limit. Stdout is capped at 4 MiB
+per process; stderr is not retained unless a trusted script redirects it.
 Reinstall dependencies and restore recorded modes when reconstructing a snapshot.
 Reports are written only in a new directory; an interrupted directory is incomplete and
 must be preserved separately, never overwritten as a successful run.
